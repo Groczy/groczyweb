@@ -29,7 +29,6 @@ import {
   query,
   where,
   Timestamp,
-  arrayUnion,
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { firebaseConfig, shopConfig } from "./firebase-config.js";
 
@@ -49,6 +48,14 @@ const ADDRESS_KEY = "groczy_web_address_v1"; // single-address version, migrated
 const ADDRESSES_KEY = "groczy_web_addresses_v1";
 const ACTIVE_ADDRESS_KEY = "groczy_web_active_address_v1";
 // (reserved for future login prefs)
+
+// ── Google Sheets Address API ─────────────────────────────────────
+// Replace the URL below with your own Apps Script Web App URL.
+// Steps:
+// 1. Create a Google Sheet with headers: uid, addressId, label, fullAddress, landmark, city, state, pincode, name, contact, createdAt
+// 2. Extensions → Apps Script → paste the doGet/doPost code → Deploy as Web App (Anyone can access)
+// 3. Copy the Web App URL and paste it here.
+const GOOGLE_SHEETS_API_URL = "https://script.google.com/macros/s/AKfycbzh6UrhtyUjK92YxPu8Ele0ZxQ-HURzpIZ4K7scqevpJdcYEDJ5sxsNagAiEbZ9zJuOuA/exec";
 
 const FALLBACK_IMG =
   "data:image/svg+xml;charset=UTF-8," +
@@ -489,14 +496,22 @@ function saveCart() {
 
 /* ── Addresses & delivery slots ───────────────────────────────────── */
 
-/** Saved addresses — loaded only from Firebase (like Flutter app). No localStorage. */
+/** Saved addresses, migrating the old single-address key if present. */
 function loadAddresses() {
-  // Return empty initially; addresses are populated from Firebase after sign-in.
+  const list = readJSON(ADDRESSES_KEY, []);
+  if (Array.isArray(list) && list.length) {
+    return list.filter((a) => a && a.fullAddress);
+  }
+  const legacy = readJSON(ADDRESS_KEY, null);
+  if (legacy && legacy.fullAddress) {
+    const migrated = [{ ...legacy, id: legacy.id || "addr_saved" }];
+    writeJSON(ADDRESSES_KEY, migrated);
+    return migrated;
+  }
   return [];
 }
 
 function saveAddresses() {
-  // localStorage write kept as backup, but addresses are source-of-truth in Firebase.
   writeJSON(ADDRESSES_KEY, state.addresses);
 }
 
@@ -1879,103 +1894,89 @@ async function placeOrderInternal({ paymentMethod = "cod", isPaid = false, payme
 
 /* ── Address ──────────────────────────────────────────────────────── */
 
-/* ── Address (Firebase Firestore) ───────────────────────────────── */
-
-function toFirestoreAddress(a, uid) {
-  return {
-    id: a.id,
-    userId: uid,
-    label: a.label || "Home",
-    fullAddress: a.fullAddress || "",
-    landmark: a.landmark || null,
-    city: a.city || "",
-    state: a.state || "",
-    pincode: a.pincode || "",
-    name: a.name || "",
-    contact: a.contact || "",
-    latitude: num(a.latitude),
-    longitude: num(a.longitude),
-    isDefault: a.isDefault === true,
-  };
-}
+/* ── Address (Google Sheets) ────────────────────────────────────── */
 
 async function saveAddressToFirebase(record) {
   const user = auth.currentUser;
   if (!user) return { ok: false, reason: "not-signed-in" };
 
-  const payload = { ...toFirestoreAddress(record, user.uid), updatedAt: Timestamp.now() };
-  const errors = [];
-  let savedAnywhere = false;
-
-  // 1) Save on user document using arrayUnion (like Flutter app):
-  //    Addresses stored as array on users/{uid} document — NOT subcollection.
   try {
-    const userRef = doc(db, "users", user.uid);
-    const existing = await getDoc(userRef);
-    if (existing.exists()) {
-      await setDoc(userRef, {
-        defaultAddressId: record.id,
-        addresses: arrayUnion(payload),
-      }, { merge: true });
-    } else {
-      await setDoc(userRef, {
-        uid: user.uid,
-        phone: record.contact || user.phoneNumber || "",
-        photoUrl: user.photoURL || "",
-        walletBalance: 0,
-        loyaltyPoints: 0,
-        totalOrders: 0,
-        isActive: true,
-        createdAt: Timestamp.now(),
-        defaultAddressId: record.id,
-        addresses: [payload],
-      });
-    }
-    savedAnywhere = true;
-  } catch (err) {
-    console.error("save user doc address failed", err);
-    errors.push(`user:${err?.code || err?.message || "error"}`);
-  }
+    const formData = new URLSearchParams();
+    formData.append("action", "save");
+    formData.append("uid", user.uid);
+    formData.append("addressId", record.id);
+    formData.append("label", record.label || "Home");
+    formData.append("fullAddress", record.fullAddress || "");
+    formData.append("landmark", record.landmark || "");
+    formData.append("city", record.city || "");
+    formData.append("state", record.state || "");
+    formData.append("pincode", record.pincode || "");
+    formData.append("name", record.name || "");
+    formData.append("contact", record.contact || "");
+    formData.append("createdAt", new Date().toISOString());
 
-  if (!savedAnywhere) return { ok: false, reason: errors.join(", ") || "unknown" };
-  return { ok: true, partialErrors: errors };
+    const resp = await fetch(GOOGLE_SHEETS_API_URL, {
+      method: "POST",
+      body: formData,
+    });
+    const result = await resp.json();
+
+    if (result.ok) return { ok: true };
+    return { ok: false, reason: result.error || "save failed" };
+  } catch (err) {
+    console.error("Google Sheets save address failed", err);
+    return { ok: false, reason: err?.message || "network error" };
+  }
 }
 
 async function loadAddressesFromFirebase(user) {
   if (!user) return;
   try {
-    const userSnap = await getDoc(doc(db, "users", user.uid));
-    const u = userSnap.exists() ? (userSnap.data() || {}) : {};
-    const arr = Array.isArray(u.addresses) ? u.addresses : [];
+    const params = new URLSearchParams({ action: "load", uid: user.uid });
+    const resp = await fetch(`${GOOGLE_SHEETS_API_URL}?${params.toString()}`, {
+      method: "GET",
+    });
+    const result = await resp.json();
 
-    const list = arr
-      .filter((a) => a && (a.fullAddress || a.name))
-      .map((a) => ({
-        id: String(a.id || `addr_${Math.random().toString(36).slice(2, 9)}`),
-        label: String(a.label || "Home"),
-        fullAddress: String(a.fullAddress || ""),
-        landmark: a.landmark || null,
-        city: String(a.city || ""),
-        state: String(a.state || ""),
-        pincode: String(a.pincode || ""),
-        name: String(a.name || ""),
-        contact: String(a.contact || ""),
-        latitude: num(a.latitude),
-        longitude: num(a.longitude),
-        isDefault: a.isDefault === true,
-      }));
+    if (!result.ok || !result.addresses) {
+      state.addresses = [];
+      saveAddresses();
+      return;
+    }
+
+    const list = result.addresses.map((a) => ({
+      id: String(a.addressId || `addr_${Math.random().toString(36).slice(2, 9)}`),
+      label: String(a.label || "Home"),
+      fullAddress: String(a.fullAddress || ""),
+      landmark: a.landmark || null,
+      city: String(a.city || ""),
+      state: String(a.state || ""),
+      pincode: String(a.pincode || ""),
+      name: String(a.name || ""),
+      contact: String(a.contact || ""),
+      latitude: num(a.latitude),
+      longitude: num(a.longitude),
+      isDefault: a.isDefault === true || a.isDefault === "true",
+    }));
 
     if (list.length) {
-      state.addresses = list;
+      // Merge with local (keep local-only ids too).
+      const merged = new Map(list.map((a) => [a.id, a]));
+      for (const local of state.addresses) {
+        if (!merged.has(local.id)) merged.set(local.id, local);
+      }
+      state.addresses = Array.from(merged.values());
       saveAddresses();
       const active = state.addresses.find((a) => a.isDefault) || state.addresses[0];
       if (active) selectAddress(active.id);
-    } else {
-      state.addresses = [];
-      saveAddresses();
+    } else if (state.addresses.length) {
+      // Push local addresses to Google Sheets once after login.
+      for (const a of state.addresses) {
+        try { await saveAddressToFirebase(a); } catch (e) { console.warn("sync address", e); }
+      }
     }
   } catch (err) {
-    console.warn("load addresses from Firebase failed", err);
+    console.warn("load addresses from Google Sheets failed", err);
   }
 }
 
@@ -1983,18 +1984,17 @@ async function deleteAddressFromFirebase(addressId) {
   const user = auth.currentUser;
   if (!user || !addressId) return;
   try {
-    const userRef = doc(db, "users", user.uid);
-    const existing = await getDoc(userRef);
-    if (existing.exists()) {
-      const arr = existing.data().addresses || [];
-      const filtered = arr.filter((a) => a.id !== addressId);
-      await setDoc(userRef, { addresses: filtered }, { merge: true });
-      if (filtered.length === 0) {
-        await setDoc(userRef, { defaultAddressId: null }, { merge: true });
-      }
-    }
+    const formData = new URLSearchParams();
+    formData.append("action", "delete");
+    formData.append("uid", user.uid);
+    formData.append("addressId", addressId);
+
+    await fetch(GOOGLE_SHEETS_API_URL, {
+      method: "POST",
+      body: formData,
+    });
   } catch (err) {
-    console.warn("delete address from Firebase failed", err);
+    console.warn("delete address from Google Sheets failed", err);
   }
 }
 
@@ -2055,7 +2055,7 @@ async function saveAddress(form) {
     } else if (savedRemote.reason === "not-signed-in") {
       toast(index >= 0 ? "Address updated on this device. Sign in to save it to your account." : "Address saved on this device. Sign in to save it to your account.");
     } else {
-      toast(`Address saved on this device, but Firebase save failed (${savedRemote.reason}).`);
+      toast(`Address saved on this device, but remote save failed (${savedRemote.reason}).`);
     }
   }, 200);
 }
