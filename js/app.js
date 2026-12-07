@@ -29,6 +29,7 @@ import {
   query,
   where,
   Timestamp,
+  arrayUnion,
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { firebaseConfig, shopConfig } from "./firebase-config.js";
 
@@ -488,22 +489,14 @@ function saveCart() {
 
 /* ── Addresses & delivery slots ───────────────────────────────────── */
 
-/** Saved addresses, migrating the old single-address key if present. */
+/** Saved addresses — loaded only from Firebase (like Flutter app). No localStorage. */
 function loadAddresses() {
-  const list = readJSON(ADDRESSES_KEY, []);
-  if (Array.isArray(list) && list.length) {
-    return list.filter((a) => a && a.fullAddress);
-  }
-  const legacy = readJSON(ADDRESS_KEY, null);
-  if (legacy && legacy.fullAddress) {
-    const migrated = [{ ...legacy, id: legacy.id || "addr_saved" }];
-    writeJSON(ADDRESSES_KEY, migrated);
-    return migrated;
-  }
+  // Return empty initially; addresses are populated from Firebase after sign-in.
   return [];
 }
 
 function saveAddresses() {
+  // localStorage write kept as backup, but addresses are source-of-truth in Firebase.
   writeJSON(ADDRESSES_KEY, state.addresses);
 }
 
@@ -1914,20 +1907,16 @@ async function saveAddressToFirebase(record) {
   const errors = [];
   let savedAnywhere = false;
 
-  // 1) Save on user document using ONLY keys allowed by existing rules:
-  //    name, email, photoUrl, fcmToken, addresses, defaultAddressId
+  // 1) Save on user document using arrayUnion (like Flutter app):
+  //    Addresses stored as array on users/{uid} document — NOT subcollection.
   try {
     const userRef = doc(db, "users", user.uid);
-    const addressesForDoc = (state.addresses || []).map((a) => toFirestoreAddress(a, user.uid));
-    const userPatch = {
-      name: record.name || user.displayName || "",
-      email: user.email || "",
-      defaultAddressId: record.id,
-      addresses: addressesForDoc,
-    };
     const existing = await getDoc(userRef);
     if (existing.exists()) {
-      await setDoc(userRef, userPatch, { merge: true });
+      await setDoc(userRef, {
+        defaultAddressId: record.id,
+        addresses: arrayUnion(payload),
+      }, { merge: true });
     } else {
       await setDoc(userRef, {
         uid: user.uid,
@@ -1938,22 +1927,14 @@ async function saveAddressToFirebase(record) {
         totalOrders: 0,
         isActive: true,
         createdAt: Timestamp.now(),
-        ...userPatch,
+        defaultAddressId: record.id,
+        addresses: [payload],
       });
     }
     savedAnywhere = true;
   } catch (err) {
     console.error("save user doc address failed", err);
     errors.push(`user:${err?.code || err?.message || "error"}`);
-  }
-
-  // 2) Save in addresses subcollection
-  try {
-    await setDoc(doc(db, "users", user.uid, "addresses", record.id), payload, { merge: true });
-    savedAnywhere = true;
-  } catch (err) {
-    console.warn("save address subcollection failed", err);
-    errors.push(`subcollection:${err?.code || "error"}`);
   }
 
   if (!savedAnywhere) return { ok: false, reason: errors.join(", ") || "unknown" };
@@ -1963,78 +1944,35 @@ async function saveAddressToFirebase(record) {
 async function loadAddressesFromFirebase(user) {
   if (!user) return;
   try {
-    const list = [];
-    const byId = new Map();
+    const userSnap = await getDoc(doc(db, "users", user.uid));
+    const u = userSnap.exists() ? (userSnap.data() || {}) : {};
+    const arr = Array.isArray(u.addresses) ? u.addresses : [];
 
-    // A) Preferred: addresses subcollection.
-    try {
-      const snap = await getDocs(collection(db, "users", user.uid, "addresses"));
-      snap.forEach((d) => {
-        const a = d.data() || {};
-        if (!a.fullAddress && !a.name) return;
-        const rec = {
-          id: String(a.id || d.id),
-          label: String(a.label || "Home"),
-          fullAddress: String(a.fullAddress || ""),
-          landmark: a.landmark || null,
-          city: String(a.city || ""),
-          state: String(a.state || ""),
-          pincode: String(a.pincode || ""),
-          name: String(a.name || ""),
-          contact: String(a.contact || ""),
-          latitude: num(a.latitude),
-          longitude: num(a.longitude),
-          isDefault: a.isDefault === true,
-        };
-        byId.set(rec.id, rec);
-      });
-    } catch (err) {
-      console.warn("load addresses subcollection failed", err);
-    }
-
-    // B) Fallback: addresses array on user doc.
-    try {
-      const userSnap = await getDoc(doc(db, "users", user.uid));
-      const u = userSnap.exists() ? (userSnap.data() || {}) : {};
-      const arr = Array.isArray(u.addresses) ? u.addresses : [];
-      for (const a of arr) {
-        if (!a || (!a.fullAddress && !a.name)) continue;
-        const id = String(a.id || `addr_${Math.random().toString(36).slice(2, 9)}`);
-        if (byId.has(id)) continue;
-        byId.set(id, {
-          id,
-          label: String(a.label || "Home"),
-          fullAddress: String(a.fullAddress || ""),
-          landmark: a.landmark || null,
-          city: String(a.city || ""),
-          state: String(a.state || ""),
-          pincode: String(a.pincode || ""),
-          name: String(a.name || ""),
-          contact: String(a.contact || ""),
-          latitude: num(a.latitude),
-          longitude: num(a.longitude),
-          isDefault: a.isDefault === true,
-        });
-      }
-    } catch (err) {
-      console.warn("load user doc addresses failed", err);
-    }
-
-    byId.forEach((v) => list.push(v));
+    const list = arr
+      .filter((a) => a && (a.fullAddress || a.name))
+      .map((a) => ({
+        id: String(a.id || `addr_${Math.random().toString(36).slice(2, 9)}`),
+        label: String(a.label || "Home"),
+        fullAddress: String(a.fullAddress || ""),
+        landmark: a.landmark || null,
+        city: String(a.city || ""),
+        state: String(a.state || ""),
+        pincode: String(a.pincode || ""),
+        name: String(a.name || ""),
+        contact: String(a.contact || ""),
+        latitude: num(a.latitude),
+        longitude: num(a.longitude),
+        isDefault: a.isDefault === true,
+      }));
 
     if (list.length) {
-      const merged = new Map(list.map((a) => [a.id, a]));
-      for (const local of state.addresses) {
-        if (!merged.has(local.id)) merged.set(local.id, local);
-      }
-      state.addresses = Array.from(merged.values());
+      state.addresses = list;
       saveAddresses();
       const active = state.addresses.find((a) => a.isDefault) || state.addresses[0];
       if (active) selectAddress(active.id);
-    } else if (state.addresses.length) {
-      for (const a of state.addresses) {
-        try { await saveAddressToFirebase(a); } catch (e) { console.warn("sync address", e); }
-      }
+    } else {
+      state.addresses = [];
+      saveAddresses();
     }
   } catch (err) {
     console.warn("load addresses from Firebase failed", err);
@@ -2045,7 +1983,16 @@ async function deleteAddressFromFirebase(addressId) {
   const user = auth.currentUser;
   if (!user || !addressId) return;
   try {
-    await deleteDoc(doc(db, "users", user.uid, "addresses", addressId));
+    const userRef = doc(db, "users", user.uid);
+    const existing = await getDoc(userRef);
+    if (existing.exists()) {
+      const arr = existing.data().addresses || [];
+      const filtered = arr.filter((a) => a.id !== addressId);
+      await setDoc(userRef, { addresses: filtered }, { merge: true });
+      if (filtered.length === 0) {
+        await setDoc(userRef, { defaultAddressId: null }, { merge: true });
+      }
+    }
   } catch (err) {
     console.warn("delete address from Firebase failed", err);
   }
